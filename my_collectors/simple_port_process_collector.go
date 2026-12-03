@@ -76,6 +76,11 @@ const (
 	// 单个端口检测的超时时间，避免长时间阻塞
 	DefaultPortCheckTimeout = 3 * time.Second
 
+	// DefaultPortCheckFailThreshold 默认端口连续失败阈值
+	// 只有连续失败达到该次数才判定端口为死亡(0)，避免单次探测抖动（如 SYN 丢包、
+	// 进程瞬时繁忙导致 accept 队列满）触发误告警；1 表示关闭防抖。
+	DefaultPortCheckFailThreshold = 3
+
 	// DefaultMemoryCleanupInterval 默认内存清理间隔
 	// 定期清理过期缓存数据的间隔，防止内存无限增长
 	DefaultMemoryCleanupInterval = 10 * time.Minute
@@ -244,6 +249,7 @@ const (
 	EnvPortStatusInterval          = "PORT_STATUS_INTERVAL"
 	EnvProcessAliveStatusInterval  = "PROCESS_ALIVE_STATUS_INTERVAL"
 	EnvPortCheckTimeout            = "PORT_CHECK_TIMEOUT"
+	EnvPortCheckFailThreshold      = "PORT_CHECK_FAIL_THRESHOLD"
 	EnvMaxParallelIPChecks         = "MAX_PARALLEL_IP_CHECKS"
 	EnvFastMode                    = "FAST_MODE"
 	EnvProcessHz                   = "PROCESS_HZ"
@@ -872,6 +878,34 @@ func updatePortStatusCache(port int, alive int, respTime float64) {
 	portStatusCache.RWMutex.Lock()
 	defer portStatusCache.RWMutex.Unlock()
 
+	now := time.Now()
+
+	// 防抖：连续失败达到阈值后才把端口标记为死亡(0)。
+	// 单次探测可能因 SYN 丢包、瞬时调度抖动或进程繁忙（accept 队列满）而失败，
+	// 直接写 0 会在 PORT_STATUS_INTERVAL（默认 60s）缓存期内持续输出 0，造成误告警。
+	if alive == 0 && portCheckFailThreshold > 1 {
+		portStatusCache.FailStreak[port]++
+		if portStatusCache.FailStreak[port] < portCheckFailThreshold {
+			if _, hasHistory := portStatusCache.Status[port]; hasHistory {
+				// 保留上一次已知状态，只刷新检测时间，避免在防抖期间输出 0
+				portStatusCache.LastCheck[port] = now
+			} else {
+				// 从未成功探测过：标记为未知(-1)，Collect 会跳过该指标而不是输出 0
+				portStatusCache.Status[port] = -1
+				portStatusCache.ResponseTime[port] = 0
+				portStatusCache.LastCheck[port] = now
+			}
+			if EnablePortCheckDebugLog {
+				log.Printf("%s 端口 %d 探测失败(%d/%d)，暂不标记死亡",
+					LogPrefix, port, portStatusCache.FailStreak[port], portCheckFailThreshold)
+			}
+			return
+		}
+	} else if alive != 0 {
+		// 探测成功，清零连续失败计数
+		portStatusCache.FailStreak[port] = 0
+	}
+
 	// 记录更新前的值，用于调试
 	if EnablePortCheckDebugLog {
 		oldRespTime := portStatusCache.ResponseTime[port]
@@ -886,7 +920,7 @@ func updatePortStatusCache(port int, alive int, respTime float64) {
 	} else {
 		portStatusCache.ResponseTime[port] = respTime
 	}
-	portStatusCache.LastCheck[port] = time.Now()
+	portStatusCache.LastCheck[port] = now
 
 	// 记录更新后的值，用于验证
 	if EnablePortCheckDebugLog {
@@ -1144,6 +1178,20 @@ var (
 		return DefaultMaxParallelIPChecks
 	}()
 
+	// portCheckFailThreshold 端口连续失败阈值配置
+	// 支持通过环境变量 PORT_CHECK_FAIL_THRESHOLD 进行配置。
+	// 连续失败达到该次数才把端口状态置为 0（死亡），避免单次探测抖动触发误告警；
+	// 设为 1 表示关闭防抖（立即标记死亡），设为 0 或非法值使用默认值。
+	portCheckFailThreshold = func() int {
+		if v := os.Getenv(EnvPortCheckFailThreshold); v != "" {
+			n, err := strconv.Atoi(v)
+			if err == nil && n > 0 {
+				return n
+			}
+		}
+		return DefaultPortCheckFailThreshold
+	}()
+
 	// fastMode 快速模式配置
 	// 支持通过环境变量 FAST_MODE 进行配置，启用后使用更短的超时时间
 	fastMode = func() bool {
@@ -1177,6 +1225,7 @@ type portStatusCacheStruct struct {
 	LastCheck     map[int]time.Time // 端口最后检测时间映射，key为端口号
 	Status        map[int]int       // 端口状态映射，key为端口号，value为状态（1=存活，0=死亡，-1=未知）
 	ResponseTime  map[int]float64   // 端口响应时间映射，key为端口号，value为响应时间（秒）
+	FailStreak    map[int]int       // 端口连续探测失败次数，用于防抖，key为端口号
 	RWMutex       sync.RWMutex      // 读写互斥锁，保证并发安全
 }
 
@@ -1186,6 +1235,7 @@ var portStatusCache = &portStatusCacheStruct{
 	LastCheck:    make(map[int]time.Time),
 	Status:       make(map[int]int),
 	ResponseTime: make(map[int]float64),
+	FailStreak:   make(map[int]int),
 }
 
 // processAliveCacheStruct 进程存活状态缓存结构体
@@ -2342,6 +2392,15 @@ func checkPortTCPWithTimeout(port int, timeout time.Duration) (alive int, respTi
 		return 1, resp
 	case <-ctx.Done():
 		wg.Wait()
+		// 竞态修复：探测成功的 goroutine 会先写入 resultOnce 再调用 cancel()，
+		// 因此 resultOnce 与 ctx.Done() 可能同时就绪，select 会随机选择。
+		// 在判定失败前再做一次非阻塞读取；wg.Wait() 后所有 goroutine 已结束，
+		// 若期间有成功探测，结果必定已在 resultOnce 中，此时应按存活处理。
+		select {
+		case resp := <-resultOnce:
+			return 1, resp
+		default:
+		}
 		// 收集所有失败的地址
 		var allFailedAddrs []string
 		// 不关闭channel，而是通过非阻塞方式收集失败的地址
@@ -2972,6 +3031,7 @@ func cleanStatusCaches(activePorts map[int]bool, activePidKeys map[string]bool) 
 		if !activePorts[port] {
 			delete(portStatusCache.Status, port)
 			delete(portStatusCache.LastCheck, port)
+			delete(portStatusCache.FailStreak, port)
 		}
 	}
 	portStatusCache.RWMutex.Unlock()
@@ -3564,6 +3624,7 @@ func cleanupExpiredCaches() {
 		if now.Sub(lastCheck) > PortStatusExpireTime {
 			delete(portStatusCache.Status, port)
 			delete(portStatusCache.LastCheck, port)
+			delete(portStatusCache.FailStreak, port)
 		}
 	}
 	portStatusCache.RWMutex.Unlock()
