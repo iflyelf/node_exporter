@@ -810,6 +810,9 @@ func processTCPDetectionQueue() {
 		return // 没有待检测的端口
 	}
 
+	// 刷新端口真实监听地址，保证本轮探测优先命中 /proc/net/tcp 中的 LISTEN 地址
+	refreshPortListenAddrs()
+
 	// 异步检测所有排队的端口
 	// 使用信号量控制并发数，避免过多并发导致系统负载过高
 	sem := make(chan struct{}, maxParallelIPChecks)
@@ -1193,7 +1196,9 @@ var (
 	}()
 
 	// fastMode 快速模式配置
-	// 支持通过环境变量 FAST_MODE 进行配置，启用后使用更短的超时时间
+	// 支持通过环境变量 FAST_MODE 进行配置，启用后单端口探测超时缩短为 500ms。
+	// 默认关闭：多网卡/多 IP、服务监听在非回环地址的主机上，单次探测可能达到
+	// 100~400ms，500ms 超时过于接近真实耗时，容易把正常端口误判为 0。
 	fastMode = func() bool {
 		if v := os.Getenv("FAST_MODE"); v != "" {
 			enabled, err := strconv.ParseBool(v)
@@ -1201,7 +1206,7 @@ var (
 				return enabled
 			}
 		}
-		return true // 默认启用快速模式
+		return false // 默认使用标准超时（PORT_CHECK_TIMEOUT，默认 3s）
 	}()
 )
 
@@ -2088,6 +2093,103 @@ func checkPortTCP(port int) (alive int, respTime float64) {
 	return checkPortTCPWithTimeout(port, portCheckTimeout)
 }
 
+// ========== 端口真实监听地址缓存 ==========
+// 从 /proc/net/tcp(6) 提取每个端口真正 LISTEN 的地址，让探测优先命中真实监听地址，
+// 避免在多网卡/多 IP 主机上遍历大量无关地址（无效拨号会拖慢探测并造成超时误判）。
+
+// portListenAddrCache 端口监听地址缓存
+var portListenAddrCache = struct {
+	RWMutex  sync.RWMutex
+	ByPort   map[int][]string
+	LastScan time.Time
+}{ByPort: make(map[int][]string)}
+
+// parseProcNetAddress 解析 /proc/net/tcp(6) 的 local_address 字段。
+// IPv4：8 位十六进制，按小端存储；IPv6：32 位十六进制，4 组 32 位小端。
+func parseProcNetAddress(hexAddr string, isIPv6 bool) string {
+	if !isIPv6 {
+		if len(hexAddr) != 8 {
+			return EmptyString
+		}
+		b := make([]byte, net.IPv4len)
+		for i := 0; i < net.IPv4len; i++ {
+			v, err := strconv.ParseUint(hexAddr[i*2:i*2+2], 16, 8)
+			if err != nil {
+				return EmptyString
+			}
+			b[net.IPv4len-1-i] = byte(v)
+		}
+		return net.IP(b).String()
+	}
+	if len(hexAddr) != 32 {
+		return EmptyString
+	}
+	b := make([]byte, net.IPv6len)
+	for g := 0; g < 4; g++ {
+		for i := 0; i < 4; i++ {
+			v, err := strconv.ParseUint(hexAddr[g*8+i*2:g*8+i*2+2], 16, 8)
+			if err != nil {
+				return EmptyString
+			}
+			b[g*4+3-i] = byte(v)
+		}
+	}
+	return net.IP(b).String()
+}
+
+// appendUniqueAddr 向切片追加不重复的地址
+func appendUniqueAddr(list []string, addr string) []string {
+	for _, item := range list {
+		if item == addr {
+			return list
+		}
+	}
+	return append(list, addr)
+}
+
+// refreshPortListenAddrs 重新解析 /proc/net/tcp(6)，刷新“端口 -> 实际监听地址”映射。
+// 只保留 LISTEN 状态的 socket，跳过 0.0.0.0 / :: 通配地址（回环探测已覆盖）。
+func refreshPortListenAddrs() {
+	addrs := make(map[int][]string)
+	for _, file := range []string{ProcNetTCPPath, ProcNetTCP6Path} {
+		content, err := os.ReadFile(procPathNoPrefix(file))
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(content), "\n")
+		for _, line := range lines[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 4 || fields[3] != TCPListenState {
+				continue
+			}
+			addrParts := strings.Split(fields[1], ColonSeparator)
+			if len(addrParts) < 2 {
+				continue
+			}
+			port, err := strconv.ParseInt(addrParts[len(addrParts)-1], 16, 32)
+			if err != nil {
+				continue
+			}
+			ip := parseProcNetAddress(addrParts[0], file == ProcNetTCP6Path)
+			if ip == EmptyString || ip == AnyIPv4 || ip == AnyIPv6 {
+				continue
+			}
+			addrs[int(port)] = appendUniqueAddr(addrs[int(port)], ip)
+		}
+	}
+	portListenAddrCache.RWMutex.Lock()
+	portListenAddrCache.ByPort = addrs
+	portListenAddrCache.LastScan = time.Now()
+	portListenAddrCache.RWMutex.Unlock()
+}
+
+// getPortListenAddrs 获取端口的真实监听地址列表
+func getPortListenAddrs(port int) []string {
+	portListenAddrCache.RWMutex.RLock()
+	defer portListenAddrCache.RWMutex.RUnlock()
+	return portListenAddrCache.ByPort[port]
+}
+
 // closeConnWithReset 以 RST 方式关闭探测连接。
 // 探测仅需确认端口可连通，不传输任何数据。若使用默认的 FIN 四次挥手关闭，
 // 当对端（被探测服务/防火墙）不正确响应 FIN 时，本地内核 TCB 会长时间停留在
@@ -2286,7 +2388,35 @@ func checkPortTCPWithTimeout(port int, timeout time.Duration) (alive int, respTi
 		return 1, minResp
 	}
 
-	// 常用地址都不通，再检测所有本地IP和宿主机IP（并发）
+	// 第二步：优先探测该端口真实 LISTEN 的地址（来自 /proc/net/tcp）。
+	// 多网卡/多 IP 主机上如果直接遍历所有地址，会产生大量无效拨号，
+	// 在并发受限或地址不可达时会显著拖慢探测甚至超时；命中真实监听地址可避免该问题。
+	if listenAddrs := getPortListenAddrs(port); len(listenAddrs) > 0 {
+		for _, ip := range listenAddrs {
+			start := time.Now()
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), timeout)
+			cost := time.Since(start).Seconds()
+			if err == nil {
+				closeConnWithReset(conn)
+				if minResp < 0 || cost < minResp {
+					minResp = cost
+				}
+				found = true
+				if EnablePortCheckDebugLog {
+					log.Printf("%s 端口 %d 在监听地址 %s 检测成功，响应时间: %.5e", LogPrefix, port, ip, cost)
+				}
+				break
+			}
+			if EnablePortCheckDebugLog {
+				log.Printf("%s 端口 %d 在监听地址 %s 检测失败: %v", LogPrefix, port, ip, err)
+			}
+		}
+		if found {
+			return 1, minResp
+		}
+	}
+
+	// 端口真实监听地址未知或均不可达时，再回退到遍历所有本地 IP（并发）
 	addrs := []string{}
 
 	// 获取宿主机IP（如果启用）
