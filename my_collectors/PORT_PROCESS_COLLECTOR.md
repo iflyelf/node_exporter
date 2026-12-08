@@ -299,3 +299,16 @@ export DEBUG=true
 2. **开发环境**: 可以增加检测频率以获得更实时的数据
 3. **资源受限环境**: 建议增加间隔时间并减少并发数
 4. **高安全环境**: 考虑禁用 HTTP 检测以减少网络活动
+
+## 已知问题
+
+### fibrechannel 采集器空指针导致 node_exporter 崩溃（退出码 2）
+
+**现象**：带 FC HBA 的主机上 `node_exporter` 反复 auto-restart，日志出现 `collector.NodeCollector.Collect.func1` 栈，`systemctl status` 显示 `status=2`。
+
+**原因**：上游 `collector/fibrechannel_linux.go` 在 `host.Counters`（或 `host.Name`）为空时直接解引用，触发 panic。该问题在 v1.9.1 / v1.13.1 / 上游 master 均存在。
+
+**处理**：
+- 本仓库的构建流程已默认禁用该采集器（`registerCollector("fibrechannel", defaultDisabled, ...)`），新版本二进制不会再崩溃；
+- 已部署的旧版本可立即在 unit 的 `ExecStart` 追加 `--no-collector.fibrechannel`，`daemon-reload` 后重启；
+- 如确实需要 FC 指标，需自行修复空指针后再显式加 `--collector.fibrechannel`。

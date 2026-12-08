@@ -48,6 +48,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-go-
 
+      - name: 禁用 fibrechannel 采集器（规避上游空指针崩溃）
+        run: |
+          # 上游 fibrechannel 采集器在 host.Counters / host.Name 为空时会空指针 panic，
+          # 整个 node_exporter 以 exit-code 2 退出（典型现象：systemd 反复 auto-restart）。
+          # FC 指标未在监控平台使用，默认禁用；如需使用可加 --collector.fibrechannel。
+          sed -i 's/registerCollector("fibrechannel", defaultEnabled,/registerCollector("fibrechannel", defaultDisabled,/' node_exporter/collector/fibrechannel_linux.go
+          ! grep -q 'registerCollector("fibrechannel", defaultEnabled,' node_exporter/collector/fibrechannel_linux.go
+          grep -n 'registerCollector("fibrechannel"' node_exporter/collector/fibrechannel_linux.go
+
       - name: 自动注册自定义采集器
         run: |
           bash my_collectors/auto_register_collectors.sh
@@ -224,6 +233,13 @@ jobs:
         with:
           go-version: '1.23.12'
           cache-dependency-path: node_exporter/go.sum
+
+      - name: 禁用 fibrechannel 采集器（规避上游空指针崩溃）
+        run: |
+          # 与主构建保持一致：上游 fibrechannel 采集器存在空指针 panic，默认禁用。
+          sed -i 's/registerCollector("fibrechannel", defaultEnabled,/registerCollector("fibrechannel", defaultDisabled,/' node_exporter/collector/fibrechannel_linux.go
+          ! grep -q 'registerCollector("fibrechannel", defaultEnabled,' node_exporter/collector/fibrechannel_linux.go
+          grep -n 'registerCollector("fibrechannel"' node_exporter/collector/fibrechannel_linux.go
 
       - name: 自动注册自定义采集器
         run: |
