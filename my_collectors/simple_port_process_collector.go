@@ -218,6 +218,11 @@ const (
 	TunInterfacePrefix     = "tun"
 	WlxInterfacePrefix    = "wlx"
 	EnxInterfacePrefix    = "enx"
+	KubeIPVSInterfacePrefix = "kube-ipvs"
+	CalicoInterfacePrefix   = "cali"
+	FlannelInterfacePrefix  = "flannel"
+	CNIInterfacePrefix      = "cni"
+	VxlanInterfacePrefix    = "vxlan"
 
 	// 常用IP地址
 	LocalhostIPv4     = "127.0.0.1"
@@ -2248,12 +2253,13 @@ func getHostIPInfo() []HostIPInfo {
 	return hostIPCache.Data
 }
 
-// isVirtualHostInterface 判断是否为虚拟网卡（如 docker、veth、br-、virbr、lo 等）
+// isVirtualHostInterface 判断是否为虚拟网卡（如 docker、veth、br-、virbr、lo、kube-ipvs0、cali、flannel 等）
 func isVirtualHostInterface(name string) bool {
 	virtualPrefixes := []string{
 		DockerInterfacePrefix, VethInterfacePrefix, BridgeInterfacePrefix, VirbrInterfacePrefix,
 		LoopbackInterface, VMNetInterfacePrefix, TapInterfacePrefix, TunInterfacePrefix,
-		WlxInterfacePrefix, EnxInterfacePrefix,
+		WlxInterfacePrefix, EnxInterfacePrefix, KubeIPVSInterfacePrefix, CalicoInterfacePrefix,
+		FlannelInterfacePrefix, CNIInterfacePrefix, VxlanInterfacePrefix,
 	}
 	for _, prefix := range virtualPrefixes {
 		if strings.HasPrefix(name, prefix) {
@@ -2755,6 +2761,7 @@ var DefaultExcludedProcesses = []string{
 	"master",
 	"rpc.statd",
 	"titanagent",
+	"kube-proxy",
 	"node_exporter",
 	"monitor_manage",
 	"dnsmasq",
